@@ -1,0 +1,46 @@
+# Weighted cross-provider virtual models.
+#
+# The main configuration already defines the concrete models for all three
+# providers, so these entries only add routing. They are kept out of the
+# default config because weighted routing splits traffic evenly: every target
+# receives requests, so a missing ANTHROPIC_API_KEY or OPENAI_API_KEY turns
+# part of the traffic into 401s instead of falling back.
+#
+# Add these entries to llm.virtualModels in deployments/docker-compose/agentgateway-config.yaml
+# after ANTHROPIC_API_KEY and OPENAI_API_KEY are set in deployments/.env.
+#
+# cheap-fast sends most traffic to the cheapest model of each provider:
+#   deepseek-v4-flash   0.30 in / 1.20 out per 1M tokens
+#   gpt-5-nano          0.05 in / 0.40 out per 1M tokens
+#   claude-haiku-4-5    1.00 in / 5.00 out per 1M tokens
+#
+# frontier sends most traffic to each provider's strongest model:
+#   gpt-5               1.25 in / 10.00 out per 1M tokens
+#   claude-opus-4-5     5.00 in / 25.00 out per 1M tokens
+#   deepseek-v4-pro     1.32 in / 3.96 out per 1M tokens
+#
+# Rates above come from deployments/docker-compose/costs/catalog.json, which is what the
+# gateway uses to attribute cost per request.
+
+virtualModels:
+  - name: cheap-fast
+    routing:
+      weighted:
+        targets:
+          - model: deepseek-v4-flash
+            weight: 40
+          - model: gpt-5-nano
+            weight: 30
+          - model: claude-haiku-4-5
+            weight: 30
+
+  - name: frontier
+    routing:
+      weighted:
+        targets:
+          - model: gpt-5
+            weight: 50
+          - model: claude-opus-4-5
+            weight: 30
+          - model: deepseek-v4-pro
+            weight: 20

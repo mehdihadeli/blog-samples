@@ -39,7 +39,7 @@ public sealed class A2aGatewayTests : GatewayTestBase
             new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
 
         var response = await client.PostAsJsonAsync(
-            Settings.Gateway.A2AUrl,
+            $"{Settings.Gateway.A2AUrl.TrimEnd('/')}/v1/message:send",
             BuildA2AMessage("Please summarize the current open tickets.")
         );
 

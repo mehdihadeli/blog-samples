@@ -1,0 +1,50 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mcp-everything
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: mcp-everything
+  template:
+    metadata:
+      labels:
+        app: mcp-everything
+    spec:
+      containers:
+        - name: supergateway
+          image: node:22-alpine
+          # Bridges the stdio-only MCP server to streamable HTTP, as the compose stack does on the host.
+          args:
+            - npx
+            - -y
+            - supergateway
+            - --stdio
+            - npx -y @modelcontextprotocol/server-everything
+            - --outputTransport
+            - streamableHttp
+            - --port
+            - "19101"
+            - --host
+            - 0.0.0.0
+          ports:
+            - containerPort: 19101
+          # npx downloads on first start can take minutes, so allow a long startup window.
+          startupProbe:
+            tcpSocket:
+              port: 19101
+            periodSeconds: 5
+            failureThreshold: 90
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mcp-everything
+spec:
+  selector:
+    app: mcp-everything
+  ports:
+    - name: http
+      port: 19101
+      targetPort: 19101

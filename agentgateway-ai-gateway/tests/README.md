@@ -27,11 +27,13 @@ From `samples/agentgateway-ai-gateway`:
 3. Start the Compose stack:
 
    ```bash
-   docker compose -f deployments/docker-compose.yaml up -d --build
+   docker compose --env-file deployments/.env -f deployments/docker-compose/docker-compose.yaml up -d --build
    ```
 
-   Compose publishes only YARP on `5000`. MCP, LLM, A2A, Admin, metrics, and
-   Keycloak are reachable through path-based routes on that port.
+   Compose publishes one host port per agentgateway listener: MCP on `3000`,
+   A2A on `3001`, API-key LLM on `4000`, browser OIDC on `4001`, VS Code JWT on
+   `4002`, Admin on `15000`, the role-gated UI on `15001`, and metrics on
+   `15020`. Keycloak is on `8080` and Grafana on `3300`.
 
 4. Start the Aspire AppHost for the first-party .NET MCPs and `SupportAgent`:
 
@@ -60,15 +62,40 @@ $env:DEEPSEEK_ENDPOINT = (Get-Content deployments/.env | Where-Object { $_ -matc
 ```
 
 Tests that require the external provider are skipped when
-`DEEPSEEK_API_KEY` is absent. Tests requiring unavailable services fail rather
-than silently passing, so start ToolHive, Compose, and Aspire first.
+`DEEPSEEK_API_KEY` is absent. A missing Keycloak, gateway, or MCP upstream also
+skips the affected test instead of reporting a false failure, so a green run on
+a partially started stack means "everything that could run passed".
+
+### Running one area
+
+The runner uses Microsoft Testing Platform syntax:
+
+```powershell
+dotnet test tests/AgentGateway.Samples.Tests/AgentGateway.Samples.Tests.csproj -- --filter-class "*AccessControlTests"
+dotnet test tests/AgentGateway.Samples.Tests/AgentGateway.Samples.Tests.csproj -- --filter-class "*RoleClaimTests"
+```
+
+## Test layout
+
+| Path | Contents |
+| --- | --- |
+| `Infrastructure/` | `GatewayTestBase` (settings, token helpers, skip policy), `OidcBrowserSession` (browser-shaped OIDC login), `McpToolClient` (cached tool discovery), `GatewayTestCaseOrderer`, `TestAssembly` |
+| `Fixtures/` | `testsettings.json` (endpoints, realm clients, users, virtual keys) and `GatewaySettings` (its strongly typed model) |
+| `*Tests.cs` | The test classes, one per gateway area |
+
+`AccessControlTests` is the matrix from the article: which role reaches which
+console page, which API calls a non-admin may make, and what a consumer can do
+without ever seeing the console. `RoleClaimTests` pins the token contract those
+rules depend on, so a Keycloak mapper change fails a test instead of silently
+opening or closing the console.
+
 
 ## Cleanup
 
 Stop the Compose stack and external MCP proxies after testing:
 
 ```bash
-docker compose -f deployments/docker-compose.yaml down
+docker compose --env-file deployments/.env -f deployments/docker-compose/docker-compose.yaml down
 ./scripts/stop-mcps.sh
 aspire stop --apphost src/AppHost/AppHost.csproj
 ```

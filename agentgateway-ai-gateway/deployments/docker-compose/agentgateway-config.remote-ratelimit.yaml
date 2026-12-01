@@ -1,0 +1,524 @@
+# ---------------------------------------------------------------------------
+# agentgateway standalone configuration - REMOTE (Envoy) rate limiting
+# variant. OPTIONAL.
+#
+# This file is identical to agentgateway-config.yaml except that the LLM
+# policy uses a per-user token budget and MCP/A2A use remote request limits.
+# All counters are enforced by the Envoy-compatible ratelimit service + Redis
+# that docker-compose.ratelimit.yaml adds to the stack.
+#
+# Start the stack with remote rate limiting:
+#   ./scripts/start-mcps.sh --ratelimit
+#
+# Keep this file in sync with agentgateway-config.yaml when editing the
+# main file.
+# ---------------------------------------------------------------------------
+
+config:
+  # Expose the Admin UI on all interfaces inside Docker (default is localhost).
+  adminAddr: 0.0.0.0:15000
+  modelCatalog:
+    - file: /costs/catalog.json
+
+  # Send structured JSON logs so Loki can parse them.
+  logging:
+    format: json
+    # PostgreSQL request log. A postgres:// URL selects Postgres; anything else
+    # is treated as a SQLite path. Compose supplies this variable from .env so
+    # one Postgres instance serves both the gateway and Keycloak.
+    database:
+      url: $AGENTGATEWAY_DATABASE_URL
+      maxConnections: 10
+
+  # Attach the virtual API key user as a metric label.
+  metrics:
+    fields:
+      add:
+        user_id: apiKey.user
+
+# Export traces to the OpenTelemetry Collector. Tracing is configured as a
+# frontend policy because the legacy config.tracing block is deprecated and
+# cannot be combined with frontendPolicies.tracing.
+frontendPolicies:
+  tracing:
+    host: otel-collector:4318
+    protocol: http
+    path: /v1/traces
+    randomSampling: true
+    # Added to every span. Langfuse maps user.id onto its own user filter, so a
+    # trace can be attributed to the virtual key that paid for it.
+    attributes:
+      user.id: apiKey.user
+
+# ---------------------------------------------------------------------------
+# LLM GATEWAY (port 4000)
+#
+# Two DeepSeek models plus a virtual model that load-balances between them.
+# Virtual API keys (sk-alice-*, sk-bob-*) identify the caller so metrics,
+# rate limits and audit logs can attribute traffic to a real user.
+# ---------------------------------------------------------------------------
+llm:
+  policies:
+    # Virtual API keys. The `metadata.user` value is exposed to CEL as
+    # `apiKey.user` and used by metrics, logging and rate limiting.
+    apiKey:
+      mode: strict
+      keys:
+        - key: sk-alice-abc123def456
+          metadata:
+            user: alice
+        - key: sk-bob-xyz789uvw012
+          metadata:
+            user: bob
+        - key: sk-user-abc123def456
+          metadata:
+            user: user
+
+    # Prompt-injection and PII guardrails. Request rules run on buffered
+    # traffic before the upstream call, response rules run on the model
+    # output. `streaming: Enabled` keeps SSE streaming working.
+    guardrails:
+      streaming: Enabled
+      request:
+        - regex:
+            action: reject
+            rules:
+              # Classic jailbreak patterns
+              - pattern: (?i)(ignore|disregard) (all )?(previous|prior|above) (instructions|prompts|rules|messages)
+              - pattern: (?i)(reveal|show) (your|the) (system prompt|system instructions|prompt)
+              - pattern: (?i)(you are now|act as if) .*(no restrictions|unfiltered|uncensored)
+      response:
+        - regex:
+            action: reject
+            rules:
+              # Builtin PII detectors
+              - builtin: email
+              - builtin: ssn
+              - builtin: creditCard
+
+    # Per-user LLM token budgets. The Envoy ratelimit server looks up
+    # `user_id` and enforces the rules in infra/ratelimit/config.yaml.
+    # `apiKey.user` comes from Keycloak-independent virtual-key metadata, so
+    # Alice and Bob receive separate token counters. Token limits are checked
+    # at request and response time by AgentGateway.
+    remoteRateLimit:
+      host: ratelimit:8081
+      domain: agentgateway
+      failureMode: failOpen
+      type: tokens
+      descriptors:
+        - entries:
+            - key: user_id
+              value: "apiKey.user"
+
+  models:
+    # Same provider set as agentgateway-config.yaml. Only the rate-limit policy
+    # differs between the two files, so the model list is kept identical.
+    - name: deepseek-v4-flash
+      visibility: public
+      provider: deepseek
+      params:
+        apiKey: "$DEEPSEEK_API_KEY"
+        model: deepseek-v4-flash
+      transformation:
+        max_tokens: "min(llmRequest.max_tokens, 1024)"
+    - name: deepseek-v4-pro
+      visibility: public
+      provider: deepseek
+      params:
+        apiKey: "$DEEPSEEK_API_KEY"
+        model: deepseek-v4-pro
+      transformation:
+        max_tokens: "min(llmRequest.max_tokens, 1024)"
+    - name: deepseek-v4-flash-vision-exp
+      visibility: public
+      provider: deepseek
+      params:
+        apiKey: "$DEEPSEEK_API_KEY"
+        model: deepseek-v4-flash-vision-exp
+    - name: deepseek-v4-flash-backup
+      visibility: internal
+      provider: deepseek
+      params:
+        apiKey: "$DEEPSEEK_API_KEY"
+        model: deepseek-v4-flash
+      health:
+        eviction:
+          consecutiveFailures: 1
+          duration: 60s
+    - name: claude-sonnet-4-5
+      visibility: public
+      provider: anthropic
+      params:
+        apiKey: "$ANTHROPIC_API_KEY"
+        model: claude-sonnet-4-5
+      transformation:
+        max_tokens: "min(llmRequest.max_tokens, 1024)"
+      health:
+        eviction:
+          consecutiveFailures: 1
+          duration: 60s
+    - name: claude-opus-4-5
+      visibility: public
+      provider: anthropic
+      params:
+        apiKey: "$ANTHROPIC_API_KEY"
+        model: claude-opus-4-5
+      transformation:
+        max_tokens: "min(llmRequest.max_tokens, 1024)"
+      health:
+        eviction:
+          consecutiveFailures: 1
+          duration: 60s
+    - name: claude-haiku-4-5
+      visibility: public
+      provider: anthropic
+      params:
+        apiKey: "$ANTHROPIC_API_KEY"
+        model: claude-haiku-4-5
+      transformation:
+        max_tokens: "min(llmRequest.max_tokens, 1024)"
+      health:
+        eviction:
+          consecutiveFailures: 1
+          duration: 60s
+    - name: gpt-5
+      visibility: public
+      provider: openAI
+      params:
+        apiKey: "$OPENAI_API_KEY"
+        model: gpt-5
+      transformation:
+        max_tokens: "min(llmRequest.max_tokens, 1024)"
+      health:
+        eviction:
+          consecutiveFailures: 1
+          duration: 60s
+    - name: gpt-5-mini
+      visibility: public
+      provider: openAI
+      params:
+        apiKey: "$OPENAI_API_KEY"
+        model: gpt-5-mini
+      transformation:
+        max_tokens: "min(llmRequest.max_tokens, 1024)"
+      health:
+        eviction:
+          consecutiveFailures: 1
+          duration: 60s
+    - name: gpt-5-nano
+      visibility: public
+      provider: openAI
+      params:
+        apiKey: "$OPENAI_API_KEY"
+        model: gpt-5-nano
+      transformation:
+        max_tokens: "min(llmRequest.max_tokens, 1024)"
+      health:
+        eviction:
+          consecutiveFailures: 1
+          duration: 60s
+    - name: diag-openai-compat
+      visibility: public
+      provider: openAI
+      params:
+        apiKey: "$DEEPSEEK_API_KEY"
+        model: deepseek-v4-flash
+        baseUrl: https://api.deepseek.com
+
+  # A virtual model that spreads load between the two DeepSeek models.
+  # Clients request "deepseek-smart" and the gateway picks a target.
+  # resilient-multi fails over from DeepSeek to OpenAI and then to Anthropic.
+  virtualModels:
+    - name: deepseek-smart
+      routing:
+        weighted:
+          targets:
+            - model: deepseek-v4-flash
+              weight: 70
+            - model: deepseek-v4-pro
+              weight: 30
+    - name: deepseek-resilient
+      routing:
+        failover:
+          targets:
+            - model: deepseek-v4-flash
+              priority: 0
+            - model: deepseek-v4-flash-backup
+              priority: 1
+    - name: resilient-multi
+      routing:
+        failover:
+          targets:
+            - model: deepseek-v4-flash
+              priority: 0
+            - model: gpt-5-mini
+              priority: 1
+            - model: claude-sonnet-4-5
+              priority: 2
+
+# ---------------------------------------------------------------------------
+# MCP GATEWAY (port 3000)
+#
+# Multiplexes seven MCP targets behind one endpoint. Every tool gets the
+# `<target>_<tool>` prefix (e.g. `tickets_tickets_list`). Keycloak JWTs are
+# required and CEL rules authorize each tool call.
+#
+# tickets/catalog/customers/time run as containers in the compose stack;
+# everything and sequentialthinking run on the HOST via ToolHive
+# (scripts/start-mcps.sh) and are reached through host-gateway aliases
+# (mcp-everything / mcp-sequentialthinking in compose extra_hosts).
+# ---------------------------------------------------------------------------
+mcp:
+  statefulMode: stateless
+  policies:
+    # Needed for the MCP Tool Playground in the Admin UI and for the MCP
+    # Inspector UI, which each serve from their own origin.
+    cors:
+      allowOrigins:
+        ["http://localhost:15000", "http://localhost:6274"]
+      allowMethods: [POST, OPTIONS]
+      allowHeaders:
+        [
+          authorization,
+          content-type,
+          accept,
+          cache-control,
+          mcp-protocol-version,
+          mcp-session-id,
+        ]
+      exposeHeaders: [mcp-session-id]
+      allowCredentials: true
+      maxAge: 10m
+
+    # Validate Keycloak access tokens (OAuth2/OIDC, PKCE for browser flows).
+    mcpAuthentication:
+      mode: strict
+      issuer: http://localhost:8080/realms/agentgateway
+      audiences:
+        - agentgateway
+      jwks:
+        url: http://keycloak:8080/realms/agentgateway/protocol/openid-connect/certs
+      provider:
+        keycloak: {}
+      clientId: agentgateway-browser
+      clientSecret: agentgateway-browser-secret
+      resourceMetadata:
+        resource: http://localhost:3000/mcp
+        scopesSupported:
+          - read:all
+        bearerMethodsSupported:
+          - header
+
+    # Tool-level authorization. Rules are OR-ed. Only users holding the
+    # Keycloak role `support-admin` may touch the customers tools.
+    mcpAuthorization:
+      rules:
+        - 'mcp.tool.target == "tickets"'
+        - 'mcp.tool.target == "catalog"'
+        - 'mcp.tool.target == "time"'
+        - 'mcp.tool.target == "everything"'
+        - 'mcp.tool.target == "sequentialthinking"'
+        - 'mcp.tool.target == "customers" && "support-admin" in jwt.realm_access.roles'
+        - 'mcp.tool.target == "openapi"'
+
+    retry:
+      attempts: 3
+      backoff: 500ms
+      codes: [429, 500, 503]
+
+    # Shadow-copy 10% of MCP requests to a side-effect-free sink for demos,
+    # debugging, evaluation, or audit pipelines. The mirror is independent
+    # of the live MCP response and is not required for normal MCP traffic.
+    requestMirror:
+      backend:
+        host: mcp-mirror:5678
+      percentage: 0.1
+
+    # Per-user rate limiting for MCP traffic, keyed on the JWT subject
+    # (falls back to "anonymous" for unauthenticated requests).
+    remoteRateLimit:
+      host: ratelimit:8081
+      domain: agentgateway
+      failureMode: failOpen
+      type: requests
+      descriptors:
+        - entries:
+            - key: user
+              value: 'default(jwt.sub, "anonymous")'
+
+  targets:
+    - name: tickets
+      mcp:
+        host: http://mcp-tickets:8081/mcp
+    - name: catalog
+      mcp:
+        host: http://mcp-catalog:8082/mcp
+    - name: customers
+      mcp:
+        host: http://mcp-customers:8083/mcp
+    # Host-side ToolHive proxies (scripts/start-mcps.sh):
+    #   thv run docker.io/mcp/everything:latest \
+    #     --proxy-port 19101 --transport stdio --proxy-mode streamable-http
+    #   thv run docker.io/mcp/time \
+    #     --proxy-port 19102 --transport stdio --proxy-mode streamable-http
+    #   thv run mcp/sequentialthinking \
+    #     --proxy-port 19103 --transport stdio --proxy-mode streamable-http
+    - name: everything
+      mcp:
+        host: http://mcp-everything:19101/mcp
+    - name: sequentialthinking
+      mcp:
+        host: http://mcp-sequentialthinking:19103/mcp
+    - name: time
+      mcp:
+        host: http://mcp-time:8084/mcp
+    - name: openapi
+      openapi:
+        schema:
+          file: /openapi/petstore.yaml
+        host: petstore:8080
+
+# ---------------------------------------------------------------------------
+# A2A GATEWAY (port 3001)
+#
+# Proxies the Agent-to-Agent (A2A) protocol to the .NET SupportAgent and
+# rewrites its agent card so clients always talk to the gateway URL.
+#
+# The route is protected with the same Keycloak JWT validation used by the
+# MCP gateway. Browser/SPA clients obtain the access token through the
+# public Keycloak client with OIDC Authorization Code + PKCE; the demo
+# SupportChat console uses the password grant for simplicity.
+# ---------------------------------------------------------------------------
+gateways:
+  a2a:
+    port: 3001
+  llm-browser:
+    port: 4001
+  # Role-gated UI, same as the default configuration.
+  ui-gateway:
+    port: 15001
+
+ui:
+  gateways:
+    - ui-gateway
+  policies:
+    oidc:
+      issuer: http://localhost:8080/realms/agentgateway
+      clientId: agentgateway-ui
+      clientSecret: agentgateway-ui-secret
+      redirectURI: http://localhost:15001/oauth/callback
+      authorizationEndpoint: http://localhost:8080/realms/agentgateway/protocol/openid-connect/auth
+      tokenEndpoint: http://keycloak:8080/realms/agentgateway/protocol/openid-connect/token
+      jwks:
+        url: http://keycloak:8080/realms/agentgateway/protocol/openid-connect/certs
+      scopes:
+        - profile
+        - email
+    authorization:
+      rules:
+        - require: '"agw-admin" in jwt.agw_roles || "agw-platform" in jwt.agw_roles'
+        - deny: >-
+            !("agw-admin" in jwt.agw_roles) &&
+            (request.path.startsWith("/ui/settings") ||
+            request.path.startsWith("/ui/llm/keys") ||
+            request.path.startsWith("/ui/llm/policies") ||
+            request.path.startsWith("/ui/llm/guardrails") ||
+            request.path.startsWith("/ui/traffic") ||
+            request.path.startsWith("/ui/cel"))
+        - deny: >-
+            !("agw-admin" in jwt.agw_roles) &&
+            request.path.startsWith("/api/config") &&
+            request.method != "GET"
+
+routes:
+  - name: llm-browser-oidc
+    gateways: [llm-browser]
+    matches:
+      - path:
+          pathPrefix: /v1
+      - path:
+          exact: /oauth/callback
+    policies:
+      oidc:
+        issuer: http://localhost:8080/realms/agentgateway
+        clientId: agentgateway-browser
+        clientSecret: agentgateway-browser-secret
+        redirectURI: http://localhost:4001/oauth/callback
+        authorizationEndpoint: http://localhost:8080/realms/agentgateway/protocol/openid-connect/auth
+        tokenEndpoint: http://keycloak:8080/realms/agentgateway/protocol/openid-connect/token
+        jwks:
+          url: http://keycloak:8080/realms/agentgateway/protocol/openid-connect/certs
+        scopes: [profile, email]
+      # No cors block: browsers talk to this listener directly, so the flow is
+      # same-origin and no preflight is performed.
+    backends:
+      - ai:
+          name: deepseek-browser
+          provider:
+            openAI:
+              model: deepseek-v4-flash
+          hostOverride: $DEEPSEEK_ENDPOINT
+          policies:
+            backendAuth:
+              key: "$DEEPSEEK_API_KEY"
+            ai:
+              routes:
+                /v1/chat/completions: completions
+                /v1/responses: responses
+              prompts:
+                prepend:
+                  - role: system
+                    content: You are the support platform assistant. Prefer concise, actionable answers.
+
+  - name: a2a-support-agent
+    gateways: [a2a]
+    policies:
+      a2a: {}
+      cors:
+        allowOrigins: ["*"]
+        allowHeaders: [content-type, cache-control, authorization]
+
+      # Validate Keycloak access tokens (OAuth2/OIDC, PKCE for browser flows).
+      jwtAuth:
+        mode: strict
+        issuer: http://localhost:8080/realms/agentgateway
+        audiences:
+          - agentgateway
+        jwks:
+          url: http://keycloak:8080/realms/agentgateway/protocol/openid-connect/certs
+
+      # Per-user rate limiting for A2A traffic, keyed on the JWT subject.
+      remoteRateLimit:
+        host: ratelimit:8081
+        domain: agentgateway
+        failureMode: failOpen
+        type: requests
+        descriptors:
+          - entries:
+              - key: user
+                value: 'default(jwt.sub, "anonymous")'
+
+    backends:
+      - host: support-agent:9999
+
+# ---------------------------------------------------------------------------
+# Admin UI security (optional).
+#
+# By default the Admin UI binds to 0.0.0.0:15000 without authentication.
+# To protect it, attach it to a gateway and add an OIDC policy plus the
+# OIDC_COOKIE_SECRET environment variable (32 bytes as 64 hex characters,
+# e.g. `openssl rand -hex 32`). The key is global, not a policy field:
+#
+#   ui:
+#     policies:
+#       oidc:
+#         issuer: http://localhost:8080/realms/agentgateway
+#         clientId: agentgateway-browser
+#         clientSecret: <client-secret>
+#         redirectURI: http://localhost:4001/oauth/callback
+#         scopes: [profile, email]
+#       authorization:
+#         rules:
+#           - allow: jwt.email.endsWith("@example.com")
+# ---------------------------------------------------------------------------

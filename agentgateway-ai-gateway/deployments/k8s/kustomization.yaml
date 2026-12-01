@@ -1,0 +1,135 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Run `k3d-up.sh` instead of applying this directly: the script generates
+# .generated/gateway.env and loads the locally built .NET images.
+# The ConfigMaps reuse the Docker Compose sources under ../docker-compose, so
+# the file-based configuration is shared and cannot drift between the two setups.
+# Rendering needs: kubectl kustomize --load-restrictor LoadRestrictionsNone .
+
+namespace: agentgateway
+
+resources:
+  - namespace.yaml
+  - components/postgres.yaml
+  - components/keycloak.yaml
+  - components/agentgateway.yaml
+  - components/petstore.yaml
+  - components/mcp-mirror.yaml
+  - components/mcp-everything.yaml
+  - components/mcp-sequentialthinking.yaml
+  - components/mcp-tickets.yaml
+  - components/mcp-catalog.yaml
+  - components/mcp-customers.yaml
+  - components/mcp-time.yaml
+  - components/support-agent.yaml
+  - components/otel-collector.yaml
+  - components/prometheus.yaml
+  - components/node-exporter.yaml
+  - components/cadvisor.yaml
+  - components/tempo.yaml
+  - components/loki.yaml
+  - components/grafana.yaml
+  - components/grafana-dashboard-importer.yaml
+  - components/langfuse-db.yaml
+  - components/langfuse-redis.yaml
+  - components/langfuse-web.yaml
+  - components/langfuse-worker.yaml
+  - components/minio.yaml
+  - components/minio-init.yaml
+  - components/clickhouse.yaml
+
+configMapGenerator:
+  - name: agentgateway-config
+    files:
+      - config.yaml=../docker-compose/agentgateway-config.yaml
+  - name: costs-catalog
+    files:
+      - catalog.json=../docker-compose/costs/catalog.json
+  - name: openapi-petstore
+    files:
+      - petstore.yaml=../docker-compose/openapi/petstore.yaml
+  - name: postgres-init
+    files:
+      - 10-init.sql=../docker-compose/infra/postgres/init.sql
+  - name: keycloak-realm
+    files:
+      - agentgateway-realm.json=../docker-compose/infra/keycloak/agentgateway-realm.json
+  - name: otel-collector-config
+    files:
+      - config.yaml=../docker-compose/infra/otel-collector.yaml
+  - name: prometheus-config
+    files:
+      - prometheus.yml=../docker-compose/infra/prometheus.yaml
+  - name: tempo-config
+    files:
+      - config.yaml=../docker-compose/infra/tempo.yaml
+  - name: loki-config
+    files:
+      - config.yaml=../docker-compose/infra/loki.yaml
+  - name: grafana-datasources
+    files:
+      - datasources.yaml=../docker-compose/infra/grafana/provisioning/datasources/datasources.yaml
+  - name: grafana-dashboards-provider
+    files:
+      - dashboards.yaml=../docker-compose/infra/grafana/provisioning/dashboards/dashboards.yaml
+  - name: grafana-dashboards-source
+    files:
+      # ConfigMap keys cannot contain spaces, so spaces become dashes. The
+      # importer derives each dashboard uid by replacing non-alphanumeric
+      # characters with dashes, so the uids stay the same.
+      - agentgateway-costs.json=../docker-compose/infra/grafana/dashboards-source/agentgateway-costs.json
+      - agentgateway-dashboard.json=../docker-compose/infra/grafana/dashboards-source/agentgateway-dashboard.json
+      - "cAdvisor-docker-insights.json=../docker-compose/infra/grafana/dashboards-source/cAdvisor-docker insights.json"
+      - "docker-cadvisor-docker-state-exporter-node-exporter.json=../docker-compose/infra/grafana/dashboards-source/docker-cadvisor-docker-state exporter-node exporter.json"
+      - "node-exporter--dashboard.json=../docker-compose/infra/grafana/dashboards-source/node-exporter- dashboard.json"
+      - node-exporter-full.json=../docker-compose/infra/grafana/dashboards-source/node-exporter-full.json
+  - name: grafana-dashboard-importer-script
+    files:
+      - import-dashboards.py=../docker-compose/import-dashboards.py
+
+# k3d-up.sh imports every image into the cluster from the host Docker cache.
+# Images tagged :latest default to Always, which would make the node ignore
+# the imported copies and pull again, so the first container uses IfNotPresent.
+patches:
+  - target:
+      kind: Deployment
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/imagePullPolicy
+        value: IfNotPresent
+  - target:
+      kind: DaemonSet
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/imagePullPolicy
+        value: IfNotPresent
+  - target:
+      kind: Job
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/imagePullPolicy
+        value: IfNotPresent
+
+secretGenerator:
+  # Written by k3d-up.sh from deployments/.env (gitignored).
+  - name: agentgateway-env
+    envs:
+      - .generated/gateway.env
+  - name: demo-credentials
+    literals:
+      - POSTGRES_PASSWORD=agentgateway
+      - KEYCLOAK_DB_PASSWORD=keycloak
+      - GRAFANA_ADMIN_PASSWORD=admin
+      - LANGFUSE_DB_PASSWORD=postgres
+      - LANGFUSE_REDIS_PASSWORD=redissecret
+      - LANGFUSE_NEXTAUTH_SECRET=agentgateway-demo-nextauth-secret-123456
+      - LANGFUSE_SALT=agentgateway-demo-salt-1234567890
+      - LANGFUSE_ENCRYPTION_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+      - LANGFUSE_INIT_PROJECT_PUBLIC_KEY=pk-lf-00000000-0000-0000-0000-000000000001
+      - LANGFUSE_INIT_PROJECT_SECRET_KEY=sk-lf-00000000-0000-0000-0000-000000000001
+      - LANGFUSE_INIT_USER_PASSWORD=admin-password
+      - LANGFUSE_AUTH=cGstbGYtMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMDAxOnNrLWxmLTAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDAwMQ==
+      - CLICKHOUSE_PASSWORD=clickhouse
+      - MINIO_ROOT_PASSWORD=miniosecret
+      - GATEWAY_API_KEY=sk-alice-abc123def456

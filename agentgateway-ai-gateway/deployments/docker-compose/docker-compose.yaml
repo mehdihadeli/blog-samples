@@ -1,0 +1,519 @@
+# ---------------------------------------------------------------------------
+# AgentGateway AI Gateway - full local stack (ToolHive runtime for MCPs)
+#
+#   agentgateway  - host-facing LLM/MCP/A2A/Admin/metrics listeners
+#                   (http://localhost:3000/3001/4000/4001/4002/15000/15020)
+#   mcp-*         - external MCPs (everything, sequentialthinking) run on the
+#                   HOST via ToolHive; first-party .NET MCPs run through Aspire
+#   support-agent - .NET A2A agent run through Aspire
+#   keycloak      - OIDC identity provider for MCP authentication (PKCE)
+#   otel-collector- OTLP traces and Docker file logs to Tempo, Loki, Langfuse
+#   tempo/loki/prometheus/grafana - LGTM observability stack
+#   langfuse      - self-hosted LLM observability
+#
+# WHEN TO USE TOOLHIVE vs DIRECT HTTP (see README "ToolHive vs direct HTTP"):
+#   - ToolHive (host)  : third-party MCP servers that are stdio-only by
+#     default (everything, sequentialthinking). thv wraps them in a streamable HTTP proxy
+#     and keeps them outside the stack. Their lifecycle is NOT managed by
+#     compose, which is why scripts/start-mcps.sh (re)starts them.
+#   - Direct HTTP (Compose): MCP servers that natively speak streamable HTTP
+#     and need Compose-managed lifecycle, restart policy, or Docker networking.
+#
+# Note: rate limiting is LOCAL by default (in-memory token buckets in the
+# gateway, see agentgateway-config.yaml). To opt into per-user Envoy rate
+# limiting you have two options:
+#   1) Override file:  docker compose -f docker-compose.yaml \
+#                          -f docker-compose.ratelimit.yaml up -d --build
+#      (scripts/start-mcps.sh --ratelimit does this for you)
+#   2) Inline (below): uncomment the `ratelimit-redis` + `ratelimit`
+#      services, add `ratelimit` to agentgateway.depends_on, and swap the
+#      /config.yaml mount to agentgateway-config.remote-ratelimit.yaml.
+#
+# Start:  ./scripts/start-mcps.sh     (ToolHive MCPs only)
+#         docker compose --env-file deployments/.env -f deployments/docker-compose/docker-compose.yaml up -d --build
+# Stop:   ./scripts/stop-mcps.sh       (ToolHive MCPs only)
+# Then:   run SupportChat from the host (see README.md)
+# ---------------------------------------------------------------------------
+name: agentgateway-ai-gateway
+
+services:
+  # -------------------------------------------------------------------------
+  # The gateway itself (hardened: read-only rootfs, no capabilities).
+  # Each listener is its own authentication boundary, so each listener is
+  # published on its own host port instead of being multiplexed behind an
+  # extra edge proxy.
+  # The everything/time MCP targets point at host-side ToolHive proxies
+  # (host-gateway), the rest are in-network containers.
+  # -------------------------------------------------------------------------
+  agentgateway:
+    image: cr.agentgateway.dev/agentgateway:latest
+    restart: unless-stopped
+    command: ["-f", "/config.yaml"]
+    ports:
+      - "3000:3000" # MCP gateway: tools and resources
+      - "3001:3001" # A2A gateway: agent-to-agent messaging
+      - "4000:4000" # LLM gateway: API-key authentication
+      - "4001:4001" # LLM gateway: browser OIDC/PKCE authentication
+      - "4002:4002" # LLM gateway: VS Code JWT authentication
+      - "15000:15000" # Admin UI and administrative API
+      - "15001:15001" # Admin UI served on its own gateway, protected by ui.policies
+      - "15020:15020" # Prometheus metrics endpoint
+    # The gateway fetches Keycloak's JWKS at startup and exits when the
+    # fetch fails - wait for the healthcheck so it never crash-loops.
+    # OPTIONAL (Envoy rate limiting): add
+    #   ratelimit:
+    #     condition: service_started
+    # and uncomment the ratelimit services below.
+    depends_on:
+      keycloak:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      otel-collector:
+        condition: service_started
+      petstore:
+        condition: service_started
+    # Hardening: read-only rootfs, no capabilities, no privilege escalation.
+    # The image default user is non-root uid 65532. There is NO docker.sock
+    # mount - the gateway holds zero container-management privileges.
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    extra_hosts:
+      # ToolHive MCP proxies run on the host (scripts/start-mcps.sh). These aliases
+      # give them the same service names used in the gateway configuration.
+      - "mcp-everything:host-gateway"
+      - "mcp-sequentialthinking:host-gateway"
+      # Aspire runs first-party application services on the host. These aliases
+      # preserve the target names used by the gateway configuration.
+      - "mcp-tickets:host-gateway"
+      - "mcp-catalog:host-gateway"
+      - "mcp-customers:host-gateway"
+      - "mcp-time:host-gateway"
+      - "support-agent:host-gateway"
+    volumes:
+      # The Admin UI can persist policy edits such as Apply CORS. The gateway
+      # root filesystem remains read-only; only this scoped config mount is writable.
+      - ./agentgateway-config.yaml:/config.yaml:rw
+      - ./costs/catalog.json:/costs/catalog.json:ro
+      - ./openapi/petstore.yaml:/openapi/petstore.yaml:ro
+      # OPTIONAL (Envoy rate limiting): swap the mount above to
+      #   - ./agentgateway-config.remote-ratelimit.yaml:/config.yaml:rw
+      # and uncomment the ratelimit services below.
+    environment:
+      - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:?set your DeepSeek key in .env}
+      - DEEPSEEK_ENDPOINT=${DEEPSEEK_ENDPOINT:-api.deepseek.com:443}
+      # Optional provider keys. The config ships models for both providers, so
+      # leaving these empty still starts the gateway; only requests routed to
+      # Anthropic or OpenAI models fail at call time.
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      # Request-log database. Any postgres:// URL selects Postgres; anything
+      # else is read as a SQLite path.
+      - AGENTGATEWAY_DATABASE_URL=${AGENTGATEWAY_DATABASE_URL:-postgres://agentgateway:agentgateway@postgres:5432/agentgateway}
+      # Browser OIDC session cookie key (AES-256-GCM). This is not a field in
+      # agentgateway-config.yaml: the gateway reads it from the environment and
+      # refuses to load an `oidc` route when it is missing or malformed. It must
+      # decode to exactly 32 bytes, i.e. 64 hex characters. Generate a real one
+      # with `openssl rand -hex 32`. The repeated pattern below is a sample-only
+      # default so `docker compose up` needs no extra step; replacing it only
+      # invalidates existing cookies, which sends browsers through login again.
+      - OIDC_COOKIE_SECRET=${OIDC_COOKIE_SECRET:-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}
+
+  # -------------------------------------------------------------------------
+  # Data: PostgreSQL for the gateway request log and the Keycloak realm
+  # -------------------------------------------------------------------------
+  # One instance, two databases, two roles. The init script creates the
+  # Keycloak database because POSTGRES_DB only creates the gateway one.
+  # Persisting to a volume keeps realm data and signing keys across recreates,
+  # which is what prevented the "token uses the unknown key" 401s when
+  # Keycloak previously used its embedded H2 store.
+  postgres:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      - POSTGRES_USER=agentgateway
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-agentgateway}
+      - POSTGRES_DB=agentgateway
+    volumes:
+      - ./infra/postgres/init.sql:/docker-entrypoint-initdb.d/10-init.sql:ro
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U agentgateway -d agentgateway']
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+
+  # -------------------------------------------------------------------------
+  # Identity: Keycloak
+  # -------------------------------------------------------------------------
+  keycloak:
+    image: quay.io/keycloak/keycloak:latest
+    restart: unless-stopped
+    command: ["start-dev", "--import-realm"]
+    ports:
+      - "8080:8080" # Browser-facing OIDC endpoints and admin console
+    expose:
+      - "9000" # Management port, health checks only
+    environment:
+      - KEYCLOAK_ADMIN=admin
+      - KEYCLOAK_ADMIN_PASSWORD=admin
+      - KC_HEALTH_ENABLED=true
+      # PostgreSQL instead of the embedded H2 store. start-dev normally keeps
+      # data in /opt/keycloak/data/h2, which is not a real database and cannot
+      # be shared or backed up. The JDBC URL points at the same Postgres
+      # instance the gateway uses, with its own database and role.
+      - KC_DB=postgres
+      - KC_DB_URL=jdbc:postgresql://postgres:5432/keycloak
+      - KC_DB_USERNAME=keycloak
+      - KC_DB_PASSWORD=${KEYCLOAK_DB_PASSWORD:-keycloak}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./infra/keycloak/agentgateway-realm.json:/opt/keycloak/data/import/agentgateway-realm.json:ro
+    healthcheck:
+      test: [
+          "CMD-SHELL",
+          # Keycloak serves /health/ready on the management interface
+          # (port 9000), not on the main HTTP port 8080.
+          "exec 3<>/dev/tcp/localhost/9000 && echo -e 'GET /health/ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3 && cat <&3 | grep -q '200 OK'",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
+  # -------------------------------------------------------------------------
+  # OPTIONAL - per-user rate limiting via Envoy ratelimit + Redis.
+  # Uncomment BOTH services below to enable. You must also:
+  #   1. swap agentgateway's /config.yaml mount to
+  #      ./agentgateway-config.remote-ratelimit.yaml
+  #   2. add `ratelimit: {condition: service_started}` to agentgateway's
+  #      depends_on
+  # Limits are defined in infra/ratelimit/config.yaml (per virtual key user
+  # / JWT subject). The override file docker-compose.ratelimit.yaml does the
+  # same thing without editing this file.
+  # -------------------------------------------------------------------------
+  # ratelimit-redis:
+  #   image: redis:latest
+  #
+  # ratelimit:
+  #   image: envoyproxy/ratelimit:master
+  #   environment:
+  #     - USE_STATSD=false
+  #     - REDIS_SOCKET_TYPE=tcp
+  #     - REDIS_URL=redis://ratelimit-redis:6379
+  #     - RUNTIME_ROOT=/data
+  #     - RUNTIME_SUBDIRECTORY=ratelimit
+  #     - RUNTIME_WATCH_ROOT=false
+  #   volumes:
+  #     - ./infra/ratelimit/config.yaml:/data/ratelimit/config:ro
+  #   depends_on:
+  #     - ratelimit-redis
+
+  # REST API exposed as MCP tools through the gateway's OpenAPI adapter.
+  petstore:
+    image: swaggerapi/petstore3:latest
+    restart: unless-stopped
+    expose:
+      - "8080"
+
+  # Demo sink for AgentGateway's MCP requestMirror policy. AgentGateway sends
+  # a shadow copy of 10% of MCP requests here for debugging, evaluation, or
+  # audit examples while the live request continues to its real MCP target.
+  # http-echo only proves that the mirror is reachable; it is not needed for
+  # normal MCP traffic. Replace it with a real side-effect-free audit or
+  # evaluation service when using request mirroring in production.
+  mcp-mirror:
+    image: hashicorp/http-echo:latest
+    command: ["-listen=:5678", "-text=mirrored"]
+    restart: unless-stopped
+    expose:
+      - "5678"
+
+  # mcp-everything and mcp-sequentialthinking run on the HOST via ToolHive
+  # (scripts/start-mcps.sh) and are proxied to the gateway at
+  # http://mcp-everything:19101/mcp and http://mcp-sequentialthinking:19103/mcp.
+  # The first-party MCP servers (tickets, catalog, customers, time) and
+  # support-agent run from the Aspire AppHost on host ports 8081-8084 and 9999.
+  # Until they are running, the gateway's MCP listener fails tools/list.
+  #
+  # WHY TOOLHIVE AND NOT CONTAINERS HERE:
+  #   - Both reference servers are stdio-only by default. ToolHive wraps them
+  #     in a streamable HTTP proxy (--transport stdio --proxy-mode
+  #     streamable-http --host 0.0.0.0) on the host.
+  #   - `everything` is published as the official image docker.io/mcp/everything,
+  #     and start-mcps.sh runs it through ToolHive like the other host MCPs.
+  #   - Containerizing them in compose would require npx/pip hacks and they
+  #     would still need a proxy sidecar anyway.
+  #   - Trade-off: ToolHive workloads are NOT managed by compose - re-run
+  #     scripts/start-mcps.sh after a reboot to bring the proxies back.
+  #
+  # IF they ever ship HTTP-native images, they can be added here as
+  # Compose-managed resources.
+
+  # -------------------------------------------------------------------------
+  # Observability: OpenTelemetry Collector -> Tempo (traces), Loki (logs),
+  # Langfuse (LLM traces). Prometheus also scrapes gateway, host, and
+  # container metrics.
+  # -------------------------------------------------------------------------
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:latest
+    # Docker JSON log files are root-readable on Docker Desktop. The Collector
+    # has no Docker socket and reads this directory through a read-only mount.
+    user: "0:0"
+    command: ["--config=/etc/otelcol-contrib/config.yaml"]
+    ports:
+      - "8889:8889" # Collector self/application metrics
+    expose:
+      - "4317" # OTLP gRPC, in-network producers only
+      - "4318" # OTLP HTTP, in-network producers only
+    # The Collector authenticates to Langfuse with HTTP Basic auth, so the
+    # credential must be base64("<public key>:<secret key>").
+    #   printf 'pk-lf-...:sk-lf-...' | base64
+    # On GNU base64 add -w 0 so the output is not line-wrapped. A wrong value
+    # shows up as 401 responses from langfuse-web in the Collector log.
+    environment:
+      - LANGFUSE_AUTH=cGstbGYtMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMDAxOnNrLWxmLTAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDAwMQ==
+    volumes:
+      - ./infra/otel-collector.yaml:/etc/otelcol-contrib/config.yaml:ro
+      - /var/lib/docker/containers:/var/lib/docker/containers:ro
+    depends_on:
+      - tempo
+      - loki
+      - langfuse-web
+
+  prometheus:
+    image: prom/prometheus:latest
+    expose:
+      - "9090"
+    volumes:
+      - ./infra/prometheus.yaml:/etc/prometheus/prometheus.yml:ro
+    depends_on:
+      - agentgateway
+
+  node-exporter:
+    image: prom/node-exporter:latest
+    platform: linux/amd64
+    restart: unless-stopped
+    expose:
+      - "9100"
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/rootfs:ro
+    command:
+      - "--path.procfs=/host/proc"
+      - "--path.rootfs=/rootfs"
+      - "--path.sysfs=/host/sys"
+
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:latest
+    platform: linux/amd64
+    restart: unless-stopped
+    privileged: true
+    expose:
+      - "8080"
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker:/var/lib/docker:ro
+      - /dev/disk:/dev/disk:ro
+
+  tempo:
+    image: grafana/tempo:latest
+    command: ["-config.file=/etc/tempo/config.yaml"]
+    expose:
+      - "3200"
+    volumes:
+      - ./infra/tempo.yaml:/etc/tempo/config.yaml:ro
+      - tempo-data:/var/tempo
+
+  loki:
+    image: grafana/loki:latest
+    command: ["-config.file=/etc/loki/config.yaml"]
+    expose:
+      - "3100"
+    volumes:
+      - ./infra/loki.yaml:/etc/loki/config.yaml:ro
+      - loki-data:/loki
+
+  grafana:
+    image: grafana/grafana:latest
+    ports:
+      - "3300:3000" # Grafana UI at URL root
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_SECURITY_CSRF_TRUSTED_ORIGINS=http://localhost:3300
+      - GF_SERVER_ROOT_URL=http://localhost:3300/
+      - GF_LIVE_ALLOWED_ORIGINS=http://localhost:3300
+    volumes:
+      - ./infra/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./infra/grafana/dashboards:/var/lib/grafana/dashboards-imported:ro
+    depends_on:
+      - prometheus
+      - loki
+      - tempo
+
+  grafana-dashboard-importer:
+    image: python:3.13-alpine
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GRAFANA_URL=http://grafana:3000
+    volumes:
+      - ./import-dashboards.py:/import-dashboards.py:ro
+      - ./infra/grafana/dashboards-source:/dashboards:ro
+    command: ["python", "/import-dashboards.py"]
+    depends_on:
+      - grafana
+
+  # -------------------------------------------------------------------------
+  # Self-hosted Langfuse (LLM observability). The Collector fans traces out to
+  # Tempo (Grafana) and to Langfuse (LLM view), see infra/otel-collector.yaml.
+  #
+  # Langfuse v3+ needs Postgres, Redis, ClickHouse, and an S3-compatible store,
+  # which is why this block is much larger than its UI. The LANGFUSE_INIT_*
+  # variables seed the org, project, and API keys on first boot, so the
+  # Collector's Basic-auth credential has something to authenticate against.
+  #
+  # Heavy: expect ~2 GB of RAM. For a lighter stack, comment this block out,
+  # remove `langfuse-web` from otel-collector.depends_on, and remove the
+  # otlphttp/langfuse exporter from the traces pipeline.
+  # -------------------------------------------------------------------------
+  langfuse-db:
+    image: postgres:latest
+    environment:
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=postgres
+      - POSTGRES_DB=langfuse
+
+  langfuse-redis:
+    image: redis:latest
+    command: ["redis-server", "--requirepass", "redissecret"]
+
+  langfuse-web:
+    image: langfuse/langfuse:latest
+    ports:
+      - "3101:3000" # Langfuse UI at URL root
+    environment:
+      - NODE_ENV=production
+      - DATABASE_URL=postgresql://postgres:postgres@langfuse-db:5432/langfuse
+      - REDIS_URL=redis://:redissecret@langfuse-redis:6379
+      - REDIS_HOST=langfuse-redis
+      - REDIS_PORT=6379
+      - REDIS_AUTH=redissecret
+      - CLICKHOUSE_URL=http://clickhouse:8123
+      - CLICKHOUSE_MIGRATION_URL=clickhouse://clickhouse:9000
+      - CLICKHOUSE_USER=clickhouse
+      - CLICKHOUSE_PASSWORD=clickhouse
+      - CLICKHOUSE_CLUSTER_ENABLED=false
+      - NEXTAUTH_URL=http://localhost:3101/api/auth
+      - NEXTAUTH_SECRET=agentgateway-demo-nextauth-secret-123456
+      - SALT=agentgateway-demo-salt-1234567890
+      - ENCRYPTION_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+      - LANGFUSE_S3_EVENT_UPLOAD_BUCKET=langfuse
+      - LANGFUSE_S3_EVENT_UPLOAD_REGION=us-east-1
+      - LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID=minio
+      - LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY=miniosecret
+      - LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT=http://minio:9000
+      - LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE=true
+      - LANGFUSE_INIT_ORG_ID=agentgateway
+      - LANGFUSE_INIT_ORG_NAME=Agent Gateway
+      - LANGFUSE_INIT_PROJECT_ID=ai-gateway
+      - LANGFUSE_INIT_PROJECT_NAME=AI Gateway
+      - LANGFUSE_INIT_PROJECT_PUBLIC_KEY=pk-lf-00000000-0000-0000-0000-000000000001
+      - LANGFUSE_INIT_PROJECT_SECRET_KEY=sk-lf-00000000-0000-0000-0000-000000000001
+      - LANGFUSE_INIT_USER_EMAIL=admin@example.com
+      - LANGFUSE_INIT_USER_NAME=Admin
+      - LANGFUSE_INIT_USER_PASSWORD=admin-password
+    depends_on:
+      langfuse-db:
+        condition: service_started
+      langfuse-redis:
+        condition: service_started
+      clickhouse:
+        condition: service_started
+      minio-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "wget --spider --quiet http://$(hostname):3000/api/public/health || exit 1",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
+  langfuse-worker:
+    image: langfuse/langfuse-worker:latest
+    environment:
+      - NODE_ENV=production
+      - DATABASE_URL=postgresql://postgres:postgres@langfuse-db:5432/langfuse
+      - REDIS_URL=redis://:redissecret@langfuse-redis:6379
+      - REDIS_HOST=langfuse-redis
+      - REDIS_PORT=6379
+      - REDIS_AUTH=redissecret
+      - CLICKHOUSE_URL=http://clickhouse:8123
+      - CLICKHOUSE_MIGRATION_URL=clickhouse://clickhouse:9000
+      - CLICKHOUSE_USER=clickhouse
+      - CLICKHOUSE_PASSWORD=clickhouse
+      - CLICKHOUSE_CLUSTER_ENABLED=false
+      - NEXTAUTH_SECRET=agentgateway-demo-nextauth-secret-123456
+      - SALT=agentgateway-demo-salt-1234567890
+      - ENCRYPTION_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+      - LANGFUSE_S3_EVENT_UPLOAD_BUCKET=langfuse
+      - LANGFUSE_S3_EVENT_UPLOAD_REGION=us-east-1
+      - LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID=minio
+      - LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY=miniosecret
+      - LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT=http://minio:9000
+      - LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE=true
+    depends_on:
+      langfuse-web:
+        condition: service_healthy
+
+  minio:
+    image: minio/minio:latest
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      - MINIO_ROOT_USER=minio
+      - MINIO_ROOT_PASSWORD=miniosecret
+    volumes:
+      - minio-data:/data
+
+  minio-init:
+    image: minio/mc:latest
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      [
+        "until mc alias set local http://minio:9000 minio miniosecret; do sleep 1; done; mc mb --ignore-existing local/langfuse",
+      ]
+    depends_on:
+      - minio
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:latest
+    environment:
+      - CLICKHOUSE_DB=default
+      - CLICKHOUSE_USER=clickhouse
+      - CLICKHOUSE_PASSWORD=clickhouse
+    volumes:
+      - clickhouse-data:/var/lib/clickhouse
+      - clickhouse-logs:/var/log/clickhouse-server
+
+# postgres-data: gateway request log + Keycloak realm and signing keys.
+volumes:
+  postgres-data:
+  tempo-data:
+  loki-data:
+  # Langfuse stack volumes.
+  clickhouse-data:
+  clickhouse-logs:
+  minio-data:

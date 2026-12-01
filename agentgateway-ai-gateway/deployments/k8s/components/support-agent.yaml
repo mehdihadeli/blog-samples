@@ -1,0 +1,46 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: support-agent
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: support-agent
+  template:
+    metadata:
+      labels:
+        app: support-agent
+    spec:
+      containers:
+        - name: support-agent
+          image: agentgateway/support-agent:local
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: ASPNETCORE_HTTP_PORTS
+              value: "9999"
+            # Advertised in the agent card; the AppHost sets the same value from its endpoint.
+            - name: A2A_SERVER_ADDRESS
+              value: http://support-agent:9999
+            # Points the agent at the gateway's LLM route inside the cluster.
+            - name: GATEWAY_LLM_URL
+              value: http://agentgateway:4000/v1
+            - name: GATEWAY_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: demo-credentials
+                  key: GATEWAY_API_KEY
+          ports:
+            - containerPort: 9999
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: support-agent
+spec:
+  selector:
+    app: support-agent
+  ports:
+    - name: a2a
+      port: 9999
+      targetPort: 9999

@@ -27,8 +27,9 @@
   </ItemGroup>
 
   <ItemGroup>
-    <None Update="testsettings.json">
+    <None Update="Fixtures/testsettings.json">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <Link>testsettings.json</Link>
     </None>
   </ItemGroup>
 

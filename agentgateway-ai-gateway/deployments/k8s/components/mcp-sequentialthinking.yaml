@@ -1,0 +1,48 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mcp-sequentialthinking
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: mcp-sequentialthinking
+  template:
+    metadata:
+      labels:
+        app: mcp-sequentialthinking
+    spec:
+      containers:
+        - name: supergateway
+          image: node:22-alpine
+          args:
+            - npx
+            - -y
+            - supergateway
+            - --stdio
+            - npx -y @modelcontextprotocol/server-sequential-thinking
+            - --outputTransport
+            - streamableHttp
+            - --port
+            - "19103"
+            - --host
+            - 0.0.0.0
+          ports:
+            - containerPort: 19103
+          startupProbe:
+            tcpSocket:
+              port: 19103
+            periodSeconds: 5
+            failureThreshold: 90
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mcp-sequentialthinking
+spec:
+  selector:
+    app: mcp-sequentialthinking
+  ports:
+    - name: http
+      port: 19103
+      targetPort: 19103

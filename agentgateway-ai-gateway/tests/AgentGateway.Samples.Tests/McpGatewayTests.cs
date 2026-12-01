@@ -1,11 +1,6 @@
-using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Json;
-using System.Text;
 using System.Text.Json;
-using Microsoft.Extensions.Logging;
-using ModelContextProtocol.Client;
-using ModelContextProtocol.Protocol;
 using Shouldly;
 using Xunit;
 
@@ -13,8 +8,6 @@ namespace AgentGateway.Samples.Tests;
 
 public sealed class McpGatewayTests : GatewayTestBase
 {
-    private static readonly ConcurrentDictionary<string, IReadOnlyList<string>> ToolCache = new();
-
     public McpGatewayTests(ITestOutputHelper output)
         : base(output) { }
 
@@ -107,60 +100,8 @@ public sealed class McpGatewayTests : GatewayTestBase
             .ShouldContain("support-admin");
     }
 
-    private async Task<IReadOnlyList<string>> ListToolsAsync(string cacheKey, string token)
-    {
-        if (ToolCache.TryGetValue(cacheKey, out var cachedTools))
-        {
-            return cachedTools;
-        }
-
-        using var loggerFactory = LoggerFactory.Create(builder =>
-            builder.SetMinimumLevel(LogLevel.Warning)
-        );
-        var transport = new HttpClientTransport(
-            new HttpClientTransportOptions
-            {
-                Endpoint = new Uri(Settings.Gateway.McpUrl),
-                AdditionalHeaders = new Dictionary<string, string>
-                {
-                    ["Authorization"] = $"Bearer {token}",
-                },
-            },
-            loggerFactory
-        );
-
-        for (var attempt = 0; ; attempt++)
-        {
-            try
-            {
-                await using var mcpClient = await McpClient.CreateAsync(
-                    transport,
-                    new McpClientOptions
-                    {
-                        ClientInfo = new Implementation { Name = "gateway-tests", Version = "1.0" },
-                    },
-                    loggerFactory
-                );
-                var tools = await mcpClient.ListToolsAsync();
-                var names = tools.Select(tool => tool.Name).ToList();
-                ToolCache[cacheKey] = names;
-                return names;
-            }
-            catch (Exception exception)
-                when ((
-                        exception.Message.Contains("429", StringComparison.Ordinal)
-                        || exception.Message.Contains(
-                            "rate limit exceeded",
-                            StringComparison.OrdinalIgnoreCase
-                        )
-                    )
-                    && attempt < 8
-                )
-            {
-                await Task.Delay(TimeSpan.FromSeconds(2), CancellationToken);
-            }
-        }
-    }
+    private Task<IReadOnlyList<string>> ListToolsAsync(string cacheKey, string token) =>
+        ListMcpToolsOrSkipAsync(cacheKey, token);
 
     private static object BuildJsonRpc(string method, int id, object @params)
     {

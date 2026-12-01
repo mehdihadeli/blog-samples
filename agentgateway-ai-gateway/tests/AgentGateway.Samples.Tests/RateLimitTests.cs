@@ -73,11 +73,16 @@ public sealed class ZZRateLimitTests : GatewayTestBase
                 var tools = await client.ListToolsAsync();
                 tools.ShouldNotBeEmpty();
             }
-            catch (Exception exception)
+            catch (Exception exception) when (IsRateLimited(exception))
             {
-                tooManyRequestsObserved = IsRateLimited(exception);
+                tooManyRequestsObserved = true;
                 Output.WriteLine(exception.Message);
                 break;
+            }
+            catch (Exception exception) when (McpToolClient.IsUpstreamUnavailable(exception))
+            {
+                Assert.Skip($"an MCP target is not running: {exception.Message}");
+                throw;
             }
         }
 
@@ -120,6 +125,11 @@ public sealed class ZZRateLimitTests : GatewayTestBase
             catch (Exception exception) when (IsRateLimited(exception) && attempt < 10)
             {
                 await Task.Delay(TimeSpan.FromSeconds(2), CancellationToken);
+            }
+            catch (Exception exception) when (McpToolClient.IsUpstreamUnavailable(exception))
+            {
+                Assert.Skip($"an MCP target is not running: {exception.Message}");
+                throw;
             }
         }
     }

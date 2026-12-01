@@ -24,14 +24,14 @@ PKCE verifier values.
 
 | Setting         | Value                                                 |
 | --------------- | ----------------------------------------------------- |
-| LLM route       | `http://localhost:5000/vscode/v1`                     |
-| Keycloak issuer | `http://localhost:5000/auth/realms/agentgateway`      |
+| LLM route       | `http://localhost:4002/v1`                            |
+| Keycloak issuer | `http://localhost:8080/realms/agentgateway`            |
 | Public client   | `agentgateway-vscode`                                 |
 | Redirect URI    | `vscode://agentgateway.vscode-provider/auth/callback` |
 | OAuth method    | Authorization Code with S256 PKCE                     |
 | JWT audience    | `agentgateway`                                        |
 
-These values match the local Compose port mapping in `samples/agentgateway-ai-gateway/deployments/docker-compose.yaml` and the route configuration in `samples/agentgateway-ai-gateway/deployments/agentgateway-config.yaml`.
+These values match the local Compose port mapping in `samples/agentgateway-ai-gateway/deployments/docker-compose/docker-compose.yaml` and the route configuration in `samples/agentgateway-ai-gateway/deployments/docker-compose/agentgateway-config.yaml`.
 and the `agentgateway-vscode` client in the sample Keycloak realm. For a
 remote deployment, change `agentgateway.baseUrl`, `agentgateway.issuer`, and
 the Keycloak client's redirect URI configuration.

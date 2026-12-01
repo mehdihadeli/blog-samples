@@ -1,0 +1,32 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mcp-mirror
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: mcp-mirror
+  template:
+    metadata:
+      labels:
+        app: mcp-mirror
+    spec:
+      containers:
+        - name: mcp-mirror
+          image: hashicorp/http-echo:latest
+          args: ["-listen=:5678", "-text=mirrored"]
+          ports:
+            - containerPort: 5678
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mcp-mirror
+spec:
+  selector:
+    app: mcp-mirror
+  ports:
+    - name: http
+      port: 5678
+      targetPort: 5678

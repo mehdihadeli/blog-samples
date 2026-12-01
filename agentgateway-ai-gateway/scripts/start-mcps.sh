@@ -25,12 +25,15 @@
 #   ./scripts/start-mcps.sh --verbose  # ... and tail the proxy logs
 #
 # Start the gateway stack separately with Docker Compose from the repository
-# root. See deployments/docker-compose.yaml and deployments/docker-compose.ratelimit.yaml.
+# root. See deployments/docker-compose/docker-compose.yaml and
+# deployments/docker-compose/docker-compose.ratelimit.yaml.
 #
 # Prerequisites:
 #   - ToolHive: winget install stacklok.thv (Windows) / brew install thv (macOS)
-#   - The compose project name is `agentgateway-ai-gateway` (set in
-#     deployments/docker-compose.yaml) so the volume chowns below work.
+#   - The ToolHive containers publish ports 19101 and 19103 on the host. The
+#     compose gateway reaches them via host-gateway; the k8s setup reaches them
+#     through the in-cluster mcp-everything and mcp-sequentialthinking services.
+#     Start the two in either order.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
