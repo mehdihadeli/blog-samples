@@ -93,7 +93,7 @@ This deletes the whole cluster, including all data in the pods.
 - **The optional ratelimit overlay is not included.** `docker-compose.ratelimit.yaml` has no Kubernetes equivalent in this sample.
 - **The gateway admin UI cannot persist policy edits.** The config is a read-only ConfigMap.
 - **cAdvisor and node-exporter are best-effort on k3d.** cAdvisor runs privileged, and both depend on host paths that k3d does not fully expose.
-- **The log pipeline reads `/var/log/pods`.** The Compose setup reads `/var/lib/docker/containers`. The collector config has both receivers, and the one that does not match the runtime does nothing. The collector runs as root so it can read the log directories.
+- **Pod logs are read from `/var/log/pods`.** Gateway access logs arrive over OTLP in both setups. The collector runs as root so it can read the pod log directories.
 - **Images are not pinned.** Public images use `:latest`, and the `IfNotPresent` pull policy keeps the images that the script imported.
 - **All credentials are demo values.** Do not reuse them outside a local sandbox.
 - **Not every path has been verified on k3d.** Supergateway in-cluster, the Keycloak issuer behind NodePort 30080, and running the gateway with a read-only root filesystem have not been confirmed.

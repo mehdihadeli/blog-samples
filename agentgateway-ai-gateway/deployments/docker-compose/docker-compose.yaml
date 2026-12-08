@@ -7,7 +7,7 @@
 #                   HOST via ToolHive; first-party .NET MCPs run through Aspire
 #   support-agent - .NET A2A agent run through Aspire
 #   keycloak      - OIDC identity provider for MCP authentication (PKCE)
-#   otel-collector- OTLP traces and Docker file logs to Tempo, Loki, Langfuse
+#   otel-collector- OTLP traces and gateway access logs to Tempo, Loki, Langfuse
 #   tempo/loki/prometheus/grafana - LGTM observability stack
 #   langfuse      - self-hosted LLM observability
 #
@@ -262,9 +262,6 @@ services:
   # -------------------------------------------------------------------------
   otel-collector:
     image: otel/opentelemetry-collector-contrib:latest
-    # Docker JSON log files are root-readable on Docker Desktop. The Collector
-    # has no Docker socket and reads this directory through a read-only mount.
-    user: "0:0"
     command: ["--config=/etc/otelcol-contrib/config.yaml"]
     ports:
       - "8889:8889" # Collector self/application metrics
@@ -280,7 +277,6 @@ services:
       - LANGFUSE_AUTH=cGstbGYtMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMDAxOnNrLWxmLTAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDAwMQ==
     volumes:
       - ./infra/otel-collector.yaml:/etc/otelcol-contrib/config.yaml:ro
-      - /var/lib/docker/containers:/var/lib/docker/containers:ro
     depends_on:
       - tempo
       - loki

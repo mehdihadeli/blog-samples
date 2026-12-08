@@ -11,25 +11,6 @@ receivers:
       http:
         endpoint: 0.0.0.0:4318
 
-  # Docker JSON logs are read from the read-only container-log mount.
-  filelog/docker:
-    include:
-      - /var/lib/docker/containers/*/*-json.log
-    start_at: end
-    include_file_path: true
-    operators:
-      - type: json_parser
-        id: parse-docker-json
-        parse_from: body
-      - type: move
-        id: move-docker-log
-        from: attributes.log
-        to: body
-      - type: time_parser
-        id: parse-docker-time
-        parse_from: attributes.time
-        layout: "%Y-%m-%dT%H:%M:%S.%fZ"
-
   # Kubernetes (containerd/CRI) logs are read from /var/log/pods. Compose hosts
   # have no such files, so this receiver is idle there. The collector excludes
   # its own pod logs to avoid a feedback loop.
@@ -52,12 +33,22 @@ processors:
   # Batch reduces exporter overhead and improves throughput for all signals.
   batch: {}
 
-  # Give Docker stdout logs a stable service identity for Loki queries.
+  # Give gateway access logs a stable service identity for Loki queries.
   resource/logs:
     attributes:
       - key: service.name
         value: agentgateway
         action: upsert
+
+  # Rewrite the empty OTLP body into a readable line: "GET /ui/login 200".
+  transform/logs:
+    error_mode: ignore
+    log_statements:
+      - context: log
+        conditions:
+          - attributes["http.request.method"] != nil
+        statements:
+          - set(body, Concat([attributes["http.request.method"], attributes["url.path"], attributes["http.response.status_code"]], " "))
 
 exporters:
   # Collector diagnostics. Useful while developing or troubleshooting.
@@ -116,11 +107,10 @@ service:
       receivers: [otlp]
       processors: [batch]
       exporters: [otlp/tempo, otlphttp/langfuse, debug]
-    # Docker logs go to Loki. AgentGateway currently writes structured logs
-    # to stdout, so this pipeline uses filelog/docker rather than otlp.
+    # Gateway access logs arrive over OTLP, get a readable body, and go to Loki.
     logs:
-      receivers: [filelog/docker]
-      processors: [resource/logs, batch]
+      receivers: [otlp]
+      processors: [resource/logs, transform/logs, batch]
       exporters: [otlphttp/loki, debug]
     # Kubernetes pod logs go to Loki too. Each pod's container name becomes
     # service.name, so the resource/logs processor is not applied here.

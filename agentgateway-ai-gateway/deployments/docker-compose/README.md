@@ -93,7 +93,7 @@ Without the AppHost, the gateway's `/mcp` route returns HTTP 500 on `tools/list`
 
 ## Logs
 
-The OpenTelemetry collector reads container logs from `/var/lib/docker/containers` and forwards them to Loki. On Docker Desktop this path is inside the VM, which is why the collector runs as root.
+The gateway sends one OTLP LogRecord per request to the collector on `otel-collector:4317`. The collector's `transform/logs` processor rewrites each empty body into a line such as `GET /ui/login 200`, and `otlphttp/loki` forwards it to Loki. Method, path, and status stay as structured metadata. The collector no longer reads Docker log files, so logs from other containers are not shipped to Loki.
 
 ## Caveats
 

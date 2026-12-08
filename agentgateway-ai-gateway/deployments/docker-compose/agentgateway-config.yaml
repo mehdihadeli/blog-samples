@@ -51,6 +51,10 @@ frontendPolicies:
     # the same apiKey expression for their user_id label.
     attributes:
       user.id: apiKey.user
+  # One OTLP LogRecord per request, sent to the collector's logs pipeline.
+  accessLog:
+    otlp:
+      host: otel-collector:4317
 llm:
   # https://agentgateway.dev/docs/standalone/latest/configuration/security/apikey-authn/
   # Default LLM component. With no gateway attachment, Agent Gateway
